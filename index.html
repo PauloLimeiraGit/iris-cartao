@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>Dados do cartão</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, sans-serif;
+      padding: 20px;
+      margin: 0;
+      background-color: #fff;
+      color: #2E2530;
+    }
+    label {
+      display: block;
+      font-size: 13px;
+      opacity: 0.7;
+      margin-bottom: 6px;
+      margin-top: 16px;
+    }
+    input, select {
+      width: 100%;
+      padding: 12px;
+      border: 1px solid rgba(150,150,150,0.4);
+      border-radius: 8px;
+      font-size: 16px;
+      color: #2E2530;
+      background: #fff;
+    }
+    .row { display: flex; gap: 10px; }
+    .row > div { flex: 1; }
+    button {
+      width: 100%;
+      background-color: #A27EB6;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 14px;
+      font-size: 16px;
+      font-weight: 600;
+      margin-top: 24px;
+    }
+    button:disabled { opacity: 0.5; }
+    .erro {
+      color: #B33A3A;
+      font-size: 13px;
+      margin-top: 12px;
+      display: none;
+    }
+    .seguro {
+      font-size: 12px;
+      opacity: 0.6;
+      text-align: center;
+      margin-top: 14px;
+    }
+  </style>
+</head>
+<body>
+  <label for="holder">Nome no cartão</label>
+  <input id="holder" type="text" autocomplete="cc-name" placeholder="Como está impresso no cartão" />
+
+  <label for="number">Número do cartão</label>
+  <input id="number" type="tel" inputmode="numeric" autocomplete="cc-number" placeholder="0000 0000 0000 0000" maxlength="23" />
+
+  <div class="row">
+    <div>
+      <label for="expMonth">Mês</label>
+      <input id="expMonth" type="tel" inputmode="numeric" placeholder="MM" maxlength="2" />
+    </div>
+    <div>
+      <label for="expYear">Ano</label>
+      <input id="expYear" type="tel" inputmode="numeric" placeholder="AA" maxlength="2" />
+    </div>
+    <div>
+      <label for="securityCode">CVV</label>
+      <input id="securityCode" type="tel" inputmode="numeric" placeholder="000" maxlength="4" />
+    </div>
+  </div>
+
+  <label for="cpf">CPF do titular do cartão</label>
+  <input id="cpf" type="tel" inputmode="numeric" placeholder="000.000.000-00" maxlength="14" />
+
+  <label for="installments">Parcelas</label>
+  <select id="installments">
+    <option value="1">1x</option>
+    <option value="2">2x</option>
+    <option value="3">3x</option>
+    <option value="4">4x</option>
+    <option value="5">5x</option>
+  </select>
+
+  <div class="erro" id="erro"></div>
+
+  <button id="btnPagar">Pagar</button>
+  <div class="seguro">Pagamento processado com segurança pelo Mercado Pago</div>
+
+  <script src="https://sdk.mercadopago.com/js/v2"></script>
+  <script>
+    var publicKey =
+      "" ||
+      new URLSearchParams(window.location.search).get("pk") ||
+      "";
+    var erroEl = document.getElementById("erro");
+    var botao = document.getElementById("btnPagar");
+    var mp = null;
+
+    try {
+      if (publicKey && typeof MercadoPago !== "undefined") {
+        mp = new MercadoPago(publicKey, { locale: "pt-BR" });
+      }
+    } catch (e) {
+      mp = null;
+    }
+
+    function mostrarErro(texto) {
+      erroEl.textContent = texto;
+      erroEl.style.display = "block";
+    }
+
+    function soNumeros(valor) {
+      return String(valor || "").replace(/\D/g, "");
+    }
+
+    // O SDK rejeita com formatos variados (Error, lista de causas, objeto).
+    // Extrai um texto curto com o motivo real, sem dados do cartão, para o
+    // cliente e para o suporte saberem o que houve.
+    function motivoDoErro(e) {
+      try {
+        var lista = Array.isArray(e) ? e : (e && e.cause) ? [].concat(e.cause) : [e];
+        return lista
+          .map(function (c) {
+            if (!c) return "";
+            if (typeof c === "string") return c;
+            return [c.code, c.message || c.description].filter(Boolean).join(" ");
+          })
+          .filter(Boolean)
+          .join(" | ")
+          .slice(0, 200);
+      } catch (x) {
+        return "";
+      }
+    }
+
+    function cpfValido(cpf) {
+      if (!/^\d{11}$/.test(cpf) || /^(\d)\1{10}$/.test(cpf)) return false;
+      for (var t = 9; t < 11; t++) {
+        var soma = 0;
+        for (var i = 0; i < t; i++) soma += Number(cpf[i]) * (t + 1 - i);
+        var digito = ((soma * 10) % 11) % 10;
+        if (digito !== Number(cpf[t])) return false;
+      }
+      return true;
+    }
+
+    // Descobre a bandeira (visa, master, elo...) e o emissor pelo início do
+    // número. O Mercado Pago exige os dois para cobrar com o token.
+    async function descobrirBandeira(numero) {
+      var bin = numero.slice(0, 8);
+      var resposta = await mp.getPaymentMethods({ bin: bin });
+      var metodo = resposta && resposta.results && resposta.results[0];
+      if (!metodo || !metodo.id) return null;
+
+      var emissor = metodo.issuer && metodo.issuer.id ? metodo.issuer.id : "";
+      if (!emissor) {
+        try {
+          var emissores = await mp.getIssuers({ paymentMethodId: metodo.id, bin: bin });
+          if (emissores && emissores[0] && emissores[0].id) emissor = emissores[0].id;
+        } catch (e) {
+          emissor = "";
+        }
+      }
+      return { bandeira: metodo.id, emissor: String(emissor || "") };
+    }
+
+    botao.addEventListener("click", async function () {
+      erroEl.style.display = "none";
+
+      var holder = document.getElementById("holder").value.trim();
+      var number = soNumeros(document.getElementById("number").value);
+      var expMonth = soNumeros(document.getElementById("expMonth").value).padStart(2, "0");
+      var expYear = soNumeros(document.getElementById("expYear").value);
+      var securityCode = soNumeros(document.getElementById("securityCode").value);
+      var installments = document.getElementById("installments").value;
+      var cpf = soNumeros(document.getElementById("cpf").value);
+
+      if (!holder || !number || !expMonth || !expYear || !securityCode || !cpf) {
+        mostrarErro("Preencha todos os campos.");
+        return;
+      }
+      // O cliente digita o ano com 2 números (ex.: 34); o Mercado Pago pede 4.
+      if (expYear.length !== 2) {
+        mostrarErro("Informe o ano de validade com 2 números. Ex.: 34");
+        return;
+      }
+      if (Number(expMonth) < 1 || Number(expMonth) > 12) {
+        mostrarErro("Mês de validade inválido. Use de 01 a 12.");
+        return;
+      }
+      if (!cpfValido(cpf)) {
+        mostrarErro("CPF do titular inválido. Confira os 11 números.");
+        return;
+      }
+      if (number.length < 13) {
+        mostrarErro("Número do cartão incompleto.");
+        return;
+      }
+      if (!mp) {
+        mostrarErro("Pagamento com cartão indisponível no momento. Tente Pix.");
+        return;
+      }
+
+      botao.disabled = true;
+
+      var etapa = "bandeira";
+      try {
+        var bandeira = await descobrirBandeira(number);
+        if (!bandeira) {
+          mostrarErro("Não reconhecemos a bandeira deste cartão. Confira o número.");
+          botao.disabled = false;
+          return;
+        }
+
+        etapa = "token";
+        var token = await mp.createCardToken({
+          cardNumber: number,
+          cardholderName: holder,
+          cardExpirationMonth: expMonth,
+          cardExpirationYear: "20" + expYear,
+          securityCode: securityCode,
+          identificationType: "CPF",
+          identificationNumber: cpf,
+        });
+
+        if (!token || !token.id) {
+          mostrarErro("Confira os dados do cartão. (sem token)");
+          botao.disabled = false;
+          return;
+        }
+
+        window.ReactNativeWebView.postMessage(JSON.stringify({
+          type: "sucesso",
+          encryptedCard: ["mp1", token.id, bandeira.bandeira, bandeira.emissor].join("|"),
+          installments: installments,
+          holderName: holder,
+        }));
+      } catch (e) {
+        // Mostra a etapa e o motivo real. Se o problema persistir, o cliente
+        // (ou você, testando) consegue dizer exatamente o que falhou.
+        var motivo = motivoDoErro(e);
+        mostrarErro(
+          "Confira os dados do cartão e tente de novo." +
+            " [" + etapa + (motivo ? ": " + motivo : "") + "]",
+        );
+        botao.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
