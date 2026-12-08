@@ -55,9 +55,29 @@
       text-align: center;
       margin-top: 14px;
     }
+    .total {
+      display: none;
+      justify-content: space-between;
+      align-items: baseline;
+      padding: 12px 14px;
+      border-radius: 8px;
+      background: #F6F1F9;
+      font-size: 15px;
+    }
+    .total strong { font-size: 17px; }
+    .nota-parcelas {
+      font-size: 12px;
+      opacity: 0.6;
+      margin-top: 6px;
+    }
   </style>
 </head>
 <body>
+  <div class="total" id="total">
+    <span>Total do pedido</span>
+    <strong id="totalValor"></strong>
+  </div>
+
   <label for="holder">Nome no cartão</label>
   <input id="holder" type="text" autocomplete="cc-name" placeholder="Como está impresso no cartão" />
 
@@ -90,6 +110,7 @@
     <option value="4">4x</option>
     <option value="5">5x</option>
   </select>
+  <div class="nota-parcelas" id="notaParcelas"></div>
 
   <div class="erro" id="erro"></div>
 
@@ -102,6 +123,10 @@
       "" ||
       new URLSearchParams(window.location.search).get("pk") ||
       "";
+    var valorTotal = Number(
+      new URLSearchParams(window.location.search).get("valor") || 0,
+    );
+    if (!(valorTotal > 0)) valorTotal = 0;
     var erroEl = document.getElementById("erro");
     var botao = document.getElementById("btnPagar");
     var mp = null;
@@ -172,6 +197,98 @@
         }
       }
       return { bandeira: metodo.id, emissor: String(emissor || "") };
+    }
+
+    // ---- Valor de cada parcela ----
+    var MAXIMO_PARCELAS = 5;
+    var PARCELA_MINIMA = 5; // mesma regra da página do produto no app
+    var seletor = document.getElementById("installments");
+    var notaParcelas = document.getElementById("notaParcelas");
+
+    function reais(valor) {
+      var partes = Number(valor).toFixed(2).split(".");
+      return "R$ " + partes[0].replace(/\B(?=(\d{3})+(?!\d))/g, ".") + "," + partes[1];
+    }
+
+    // opcoes: [{ parcelas, valorParcela }]
+    function montarParcelas(opcoes) {
+      var escolhida = Number(seletor.value) || 1;
+      seletor.innerHTML = "";
+      opcoes.forEach(function (o) {
+        var opt = document.createElement("option");
+        opt.value = String(o.parcelas);
+        opt.textContent =
+          o.parcelas === 1
+            ? "1x de " + reais(o.valorParcela) + " (à vista)"
+            : o.parcelas + "x de " + reais(o.valorParcela) + " sem juros";
+        seletor.appendChild(opt);
+      });
+      var maior = opcoes.length ? opcoes[opcoes.length - 1].parcelas : 1;
+      seletor.value = String(Math.min(escolhida, maior));
+    }
+
+    // Antes do número do cartão: total dividido pelas parcelas.
+    function parcelasEstimadas() {
+      var maximo = Math.max(
+        1,
+        Math.min(MAXIMO_PARCELAS, Math.floor(valorTotal / PARCELA_MINIMA)),
+      );
+      var opcoes = [];
+      for (var n = 1; n <= maximo; n++) {
+        opcoes.push({ parcelas: n, valorParcela: valorTotal / n });
+      }
+      return opcoes;
+    }
+
+    // Com o número do cartão: parcelas e valores do próprio Mercado Pago.
+    // Parcela que o Mercado Pago cobraria com juros da cliente aparece pelo
+    // valor sem juros, porque o servidor embute esses juros no preço
+    // (criar-pedido-cartao): a cliente paga só o total do pedido.
+    var ultimoBin = "";
+    async function parcelasDoMercadoPago(bin) {
+      if (!mp || !valorTotal || bin === ultimoBin) return;
+      ultimoBin = bin;
+      try {
+        var resposta = await mp.getInstallments({
+          amount: valorTotal.toFixed(2),
+          bin: bin,
+          paymentTypeId: "credit_card",
+        });
+        var custos = (resposta && resposta[0] && resposta[0].payer_costs) || [];
+        if (bin !== ultimoBin || custos.length === 0) return;
+        var opcoes = custos
+          .filter(function (c) { return c.installments <= MAXIMO_PARCELAS; })
+          .map(function (c) {
+            var semJuros = Number(c.installment_rate) === 0;
+            return {
+              parcelas: c.installments,
+              valorParcela: semJuros
+                ? Number(c.installment_amount)
+                : valorTotal / c.installments,
+            };
+          });
+        if (opcoes.length > 0) {
+          montarParcelas(opcoes);
+          notaParcelas.textContent = "Valores informados pelo Mercado Pago para este cartão.";
+        }
+      } catch (e) {
+        // Sem resposta: ficam os valores estimados.
+      }
+    }
+
+    if (valorTotal > 0) {
+      document.getElementById("totalValor").textContent = reais(valorTotal);
+      document.getElementById("total").style.display = "flex";
+      montarParcelas(parcelasEstimadas());
+      document.getElementById("number").addEventListener("input", function () {
+        var digitos = soNumeros(this.value);
+        if (digitos.length >= 8) parcelasDoMercadoPago(digitos.slice(0, 8));
+        else if (ultimoBin) {
+          ultimoBin = "";
+          montarParcelas(parcelasEstimadas());
+          notaParcelas.textContent = "";
+        }
+      });
     }
 
     botao.addEventListener("click", async function () {
